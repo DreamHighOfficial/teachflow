@@ -20,7 +20,8 @@ dialog{border:0;border-radius:14px;background:var(--card);color:var(--ink);width
 @media(max-width:700px){body{display:block}nav{width:auto;display:flex;overflow-x:auto}nav b{display:none}nav button{white-space:nowrap}}
 @media print{nav,header button,.bar{display:none}}
 #login{margin:auto;width:min(340px,92vw)}#login input,#login button{width:100%;margin-bottom:8px}.out>nav,.out>main,body:not(.out)>#login{display:none}
-</style></head><body class="out"><div id="login" class="card"><h1>TeachFlow</h1><form onsubmit="event.preventDefault();login()"><input id="u" placeholder="Username" autocomplete="username" required><input id="p" type="password" placeholder="Password" autocomplete="current-password" required><button class="go">Log in</button></form><button onclick="google()">Sign in with Google</button><p id="msg" role="alert"></p></div><nav id="nav"></nav><main><header><button onclick="document.body.classList.toggle('shut')" aria-label="Toggle menu">☰</button><h1 id="title"></h1><button id="bell" onclick="alerts()"></button><button onclick="page='Settings';draw()">Profile</button><button onclick="firebase.auth().signOut().then(()=>location.reload())">Sign out</button><button class="go" onclick="edit('classes')">+ Add class</button></header><div id="view"></div></main><dialog id="dlg"></dialog><div id="toast" role="status"></div>
+.stu nav,.stu header button:not(#out){display:none}
+</style></head><body class="out"><div id="login" class="card"><h1>TeachFlow</h1><form onsubmit="event.preventDefault();login()"><input id="u" placeholder="Username" autocomplete="username" required><input id="p" type="password" placeholder="Password" autocomplete="current-password" required><button class="go">Log in</button></form><button onclick="google()">Sign in with Google</button><p id="msg" role="alert"></p></div><nav id="nav"></nav><main><header><button onclick="document.body.classList.toggle('shut')" aria-label="Toggle menu">☰</button><h1 id="title"></h1><button id="bell" onclick="alerts()"></button><button onclick="page='Settings';draw()">Profile</button><button id="out" onclick="firebase.auth().signOut().then(()=>location.reload())">Sign out</button><button class="go" onclick="edit('classes')">+ Add class</button></header><div id="view"></div></main><dialog id="dlg"></dialog><div id="toast" role="status"></div>
 <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script><script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script><script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
 <script>
 // 1) PASTE YOUR FIREBASE CONFIG AND ADMIN GMAIL HERE
@@ -29,9 +30,9 @@ const ADMIN="dreamhighenglish123@gmail.com",DOMAIN="@teachflow.example";
 const $=id=>document.getElementById(id),iso=d=>d.toLocaleDateString('en-CA'),add=(s,n)=>{const d=new Date(s+'T12:00');d.setDate(d.getDate()+n);return iso(d)},today=iso(new Date()),uid=()=>Math.random().toString(36).slice(2,9),esc=v=>String(v??'').replace(/[&<>"]/g,c=>`&#${c.charCodeAt(0)};`);
 const STAT=['Scheduled','Completed','Student Absent','Teacher Absent','Cancelled','Rescheduled'],KEY='teachflow';
 function sample(){return{set:{name:'Teacher',cur:'₱',absent:true,dark:false},schools:[{id:'private',name:'Private Classes',color:'#0d8479',rate:400},{id:'s1',name:'Sample ESL Academy',color:'#5b7fc7',rate:250,contact:'Coordinator',payday:'15th and 30th'}],students:[{id:'a',name:'Mika (sample)',school:'private',course:'Conversation',mins:60,enrolled:12},{id:'b',name:'Ken (sample)',school:'s1',course:'Phonics',mins:30,enrolled:20}],classes:[{id:'c1',student:'a',school:'private',date:today,start:'14:00',end:'15:00',status:'Scheduled'},{id:'c2',student:'b',school:'s1',date:add(today,-1),start:'18:00',end:'18:30',status:'Completed'}],tasks:[{id:'t1',title:'Prepare materials for Mika',due:today,priority:'High'}]}}
-let db=sample(),me=null,isAdmin=false,teachers=[],fs;
+let db=sample(),me=null,isAdmin=false,teachers=[],logins=[],fs;
 let page='Dashboard',mode='week',cur=today,q='',filter='';
-const save=m=>{fs.doc('data/'+me).set({json:JSON.stringify(db)}).then(()=>toast(m||'Saved')).catch(()=>toast('Not saved. Check your connection and access.'));draw()};
+const save=m=>{fs.doc('data/'+me).set({json:JSON.stringify(db)}).then(publish).then(()=>toast(m||'Saved')).catch(()=>toast('Not saved. Check your connection and access.'));draw()};
 const toast=m=>{$('toast').textContent=m;setTimeout(()=>$('toast').textContent='',3000)};
 const by=(t,id)=>db[t].find(x=>x.id===id)||{},hrs=c=>(new Date('2000-01-01T'+c.end)-new Date('2000-01-01T'+c.start))/36e5,billable=c=>c.status==='Completed'||(db.set.absent&&c.status==='Student Absent'),rate=c=>+(by('students',c.student).rate||by('schools',c.school).rate||0),pay=c=>billable(c)?hrs(c)*rate(c):0,money=n=>db.set.cur+n.toLocaleString(undefined,{maximumFractionDigits:2}),sum=(a,f)=>a.reduce((n,x)=>n+f(x),0),used=s=>db.classes.filter(c=>c.student===s.id&&billable(c)).length;
 const opts=t=>db[t].map(x=>[x.id,x.name]);
@@ -85,17 +86,30 @@ function draw(){document.documentElement.classList.toggle('dark',db.set.dark);$(
 const say=m=>$('msg').textContent=m;
 function login(){say('Signing in…');firebase.auth().signInWithEmailAndPassword($('u').value.trim().toLowerCase()+DOMAIN,$('p').value).catch(()=>say('Wrong username or password, or no connection.'))}
 function google(){firebase.auth().signInWithPopup(new firebase.auth.GoogleAuthProvider()).catch(e=>say('Google sign-in failed: '+e.code))}
-async function enter(user){const email=user.email.toLowerCase();isAdmin=email===ADMIN.toLowerCase()&&user.emailVerified;
- if(isAdmin)me='admin';else if(email.endsWith(DOMAIN))me=email.slice(0,-DOMAIN.length);else me=(await fs.doc('emails/'+email).get()).data()?.u;
+async function enter(user){const email=user.email.toLowerCase(),byName=email.endsWith(DOMAIN),name=byName?email.slice(0,-DOMAIN.length):'';
+ isAdmin=email===ADMIN.toLowerCase()&&user.emailVerified;
+ if(byName){const st=await fs.doc('students/'+name).get();if(st.exists)return studentView(name,st.data())}
+ me=isAdmin?'admin':byName?name:(await fs.doc('emails/'+email).get()).data()?.u;
  if(!me||!isAdmin&&!(await fs.doc('teachers/'+me).get()).exists)throw 0;
- const d=(await fs.doc('data/'+me).get()).data();if(d)db=JSON.parse(d.json);else{db=sample();if(!isAdmin){db.set.name=me}}
- if(isAdmin)await loadTeachers();document.body.classList.remove('out');draw()}
+ const d=(await fs.doc('data/'+me).get()).data();if(d)db=JSON.parse(d.json);else{db=sample();if(!isAdmin)db.set.name=me}
+ if(isAdmin)await loadTeachers();await loadLogins();await publish().catch(()=>toast('Student pages could not be updated'));document.body.classList.remove('out');draw()}
+async function studentView(u,st){let v;try{v=(await fs.doc('views/'+u).get()).data()}catch{}
+ const list=v?JSON.parse(v.json):[];document.body.classList.add('stu');document.body.classList.remove('out');$('title').textContent='My classes, '+st.name;
+ $('view').innerHTML=card('Schedule',table(['Date','Time','Status','Lesson'],list.map(c=>[esc(c.date),esc(c.start+'–'+c.end),esc(c.status),esc(c.topic)])))}
+async function loadLogins(){logins=(await fs.collection('students').where('teacher','==',me).get()).docs.map(d=>({u:d.id,...d.data()}))}
+const viewOf=l=>({teacher:me,json:JSON.stringify(db.classes.filter(c=>c.student===l.sid).sort((a,b)=>(a.date+a.start).localeCompare(b.date+b.start)).map(({date,start,end,status,topic})=>({date,start,end,status,topic})))});
+const publish=()=>Promise.all(logins.map(l=>fs.doc('views/'+l.u).set(viewOf(l))));
+async function makeLogin(u,pw){const maker=firebase.apps.find(a=>a.name==='maker')||firebase.initializeApp(CONFIG,'maker');await maker.auth().setPersistence('none');await maker.auth().createUserWithEmailAndPassword(u+DOMAIN,pw);await maker.auth().signOut()}
+V['Student Logins']=()=>card('Create a student login',`<p>Add the student under My Students first.</p><form onsubmit="event.preventDefault();addLogin(this)"><label>Student<select name="sid" required>${opts('students').map(([a,b])=>`<option value="${esc(a)}">${esc(b)}</option>`).join('')}</select></label><label>Username (letters and numbers)<input name="u" pattern="[A-Za-z0-9]{3,20}" required></label><label>Password (6 characters or more)<input name="pw" minlength="6" required></label><button class="go">Create login</button></form>`)+card('Student accounts',table(['Student','Username',''],logins.map(l=>[esc(l.name),esc(l.u),`<button onclick="removeLogin('${esc(l.u)}')">Remove access</button>`])));
+async function addLogin(f){const u=f.u.value.toLowerCase(),sid=f.sid.value,name=by('students',sid).name;if(!sid)return toast('Add a student first');if(u==='admin')return toast('Choose another username');
+ try{await makeLogin(u,f.pw.value)}catch(e){return toast(e.code==='auth/email-already-in-use'?'That username is taken':'Could not create login: '+e.code)}
+ try{await fs.doc('students/'+u).set({teacher:me,sid,name});await fs.doc('data/'+me).set({json:JSON.stringify(db)});logins.push({u,sid,name});await publish();draw();toast('Login created')}catch(e){toast('Login not finished: '+e.code)}}
+function removeLogin(u){modal('<h3>Remove this student\'s access?</h3>','Remove');$('dlg').querySelector('form').onsubmit=async e=>{if(e.submitter.value!=='ok')return;try{await fs.doc('views/'+u).delete();await fs.doc('students/'+u).delete();await loadLogins();draw();toast('Access removed')}catch{toast('Could not remove access')}}}
 async function loadTeachers(){teachers=(await fs.collection('teachers').get()).docs.map(d=>({u:d.id,...d.data()}))}
 V.Teachers=()=>card('Add a teacher',`<form onsubmit="event.preventDefault();addTeacher(this)"><label>Name<input name="name" required></label><label>Username (letters and numbers)<input name="u" pattern="[A-Za-z0-9]{3,20}" required></label><label>Password (6 characters or more)<input name="pw" minlength="6" required></label><label>Google email<input name="google" type="email" required></label><button class="go">Create account</button></form>`)+card('Teacher accounts',table(['Name','Username','Google email',''],teachers.map(t=>[esc(t.name),esc(t.u),esc(t.google),`<button onclick="removeTeacher('${esc(t.u)}')">Remove access</button>`])));
 async function addTeacher(f){const u=f.u.value.toLowerCase(),google=f.google.value.trim().toLowerCase();
  if(u==='admin'||teachers.some(t=>t.u===u||t.google===google))return toast('That username or email is already used');
- const maker=firebase.apps.find(a=>a.name==='maker')||firebase.initializeApp(CONFIG,'maker');
- try{await maker.auth().setPersistence('none');await maker.auth().createUserWithEmailAndPassword(u+DOMAIN,f.pw.value);await maker.auth().signOut();
+ try{await makeLogin(u,f.pw.value);
   await fs.batch().set(fs.doc('teachers/'+u),{name:f.name.value,google}).set(fs.doc('emails/'+google),{u}).commit();
   await loadTeachers();draw();toast('Account created')}catch(e){toast('Could not create account: '+e.code)}}
 function removeTeacher(u){const t=teachers.find(x=>x.u===u);modal('<h3>Remove this teacher\'s access?</h3><p>Their class data is kept.</p>','Remove');$('dlg').querySelector('form').onsubmit=async e=>{if(e.submitter.value!=='ok')return;try{await fs.batch().delete(fs.doc('teachers/'+u)).delete(fs.doc('emails/'+t.google)).commit();await loadTeachers();draw();toast('Access removed')}catch{toast('Could not remove access')}}}
