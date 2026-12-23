@@ -32,7 +32,6 @@
     #classroom .screen canvas{position:absolute;inset:0;width:100%;height:100%}
     #classroom .screen canvas.drawing{cursor:crosshair;touch-action:none}
     #classroom .tools{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}
-    #classroom .tools[hidden]{display:none}
     #classroom .swatch{width:36px;height:36px;padding:0;border-radius:50%}
     #classroom .tools .on{outline:3px solid var(--ink);outline-offset:1px}
     @media(max-width:700px){#classroom .call.sharing{grid-template-columns:minmax(0,1fr)}
@@ -72,7 +71,7 @@
     const sendScreen = () => r.pc?.getTransceivers()[2]?.sender.replaceTrack(r.screenTrack());
 
     r.screenVideo = make('video', { autoplay: true, muted: true, playsInline: true });
-    const canvas = make('canvas', { ariaLabel: 'Annotations on the shared screen' });
+    const canvas = make('canvas', { className: 'drawing', ariaLabel: 'Annotations on the shared screen' });
     const frame = make('div', { className: 'screen' }, r.screenVideo, canvas);
     const tools = make('div', { className: 'tools' });
     const stage = make('div', { className: 'stage' }, tools, frame);
@@ -94,14 +93,12 @@
       const source = r.screen || (theirs ? r.remoteScreen : null);
       if (r.screenVideo.srcObject !== source) r.screenVideo.srcObject = source;
       share.disabled = !!theirs;
-      tools.hidden = role !== 'teacher';
-      canvas.classList.toggle('drawing', role === 'teacher');
       if (on) fit();
     };
 
     // ---- annotations: points are stored as 0..1 of the picture, so every screen size matches ----
     const strokes = new Map();
-    let colour = '#e11d48', highlight = false, current = null, sentAt = 0;
+    let colour = role === 'teacher' ? '#e11d48' : '#2563eb', highlight = false, current = null, sentAt = 0;
     function paint() {
       const width = canvas.clientWidth, height = canvas.clientHeight;
       if (!width) return;
@@ -137,9 +134,9 @@
         .map((n) => Math.round(Math.min(1, Math.max(0, n)) * 10000) / 10000);
     };
     canvas.onpointerdown = (e) => {
-      if (role !== 'teacher' || e.button !== 0) return;
+      if (e.button !== 0) return;
       canvas.setPointerCapture(e.pointerId);
-      current = { id: newId(), at: Date.now(), colour, highlight, points: point(e) };
+      current = { id: newId(), by: role, at: Date.now(), colour, highlight, points: point(e) };
       current.points.push(...current.points); // a tap leaves a dot
       strokes.set(current.id, current);
       paint();
@@ -148,7 +145,7 @@
       if (!current) return;
       if (current.points.length < 3000) current.points.push(...point(e));
       paint();
-      if (Date.now() - sentAt > 300) { sentAt = Date.now(); saveStroke(current); } // students see it as you draw
+      if (Date.now() - sentAt > 300) { sentAt = Date.now(); saveStroke(current); } // the other person sees it as you draw
     };
     canvas.onpointerup = canvas.onpointercancel = () => {
       if (!current) return;
@@ -176,7 +173,7 @@
     }
     pick(colour, false);
     tools.append(pen, marker, ...swatches,
-      button('Undo', () => { const last = [...strokes.values()].sort((a, b) => a.at - b.at).pop(); if (last) removeStroke(last.id); }),
+      button('Undo', () => { const last = [...strokes.values()].filter((s) => s.by === role).sort((a, b) => a.at - b.at).pop(); if (last) removeStroke(last.id); }),
       button('Clear all', clearInk));
 
     const shareDoc = () => fs.doc(`${r.path}/live/share`);
@@ -193,7 +190,10 @@
     const share = button('Share screen', async () => {
       if (r.screen) return stopShare();
       try {
-        const screen = await navigator.mediaDevices.getDisplayMedia({ video: true });
+        // Keep TeachFlow in front after picking a tab or window (Chrome and Edge).
+        const controller = window.CaptureController && new CaptureController();
+        const screen = await navigator.mediaDevices.getDisplayMedia(controller ? { video: true, controller } : { video: true });
+        try { controller?.setFocusBehavior('no-focus-change'); } catch { /* a whole screen was picked: nothing to keep in front */ }
         if (room !== r) return screen.getTracks().forEach((t) => t.stop());
         clearInk();
         r.screen = screen;
