@@ -21,7 +21,22 @@
     #classroom textarea{width:100%}
     #classroom .text{white-space:pre-wrap;min-height:60px;font-size:18px}
     #classroom .log{max-height:220px;overflow-y:auto;margin-bottom:8px}
-    #classroom form{display:flex;gap:8px}#classroom form input{flex:1;min-width:0}`;
+    #classroom form{display:flex;gap:8px}#classroom form input{flex:1;min-width:0}
+    #classroom .stage{display:none}
+    #classroom .call.sharing{display:grid;grid-template-columns:180px minmax(0,1fr);gap:10px;align-items:start;margin-bottom:10px}
+    #classroom .sharing .videos{display:flex;flex-direction:column;margin:0}
+    #classroom .sharing figure{font-size:13px}
+    #classroom .sharing .stage{display:block;min-width:0}
+    #classroom .screen{position:relative;margin:0 auto;background:#10151f}
+    #classroom .screen video{display:block;width:100%;height:100%;max-height:none;border-radius:0;object-fit:contain}
+    #classroom .screen canvas{position:absolute;inset:0;width:100%;height:100%}
+    #classroom .screen canvas.drawing{cursor:crosshair;touch-action:none}
+    #classroom .tools{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+    #classroom .tools[hidden]{display:none}
+    #classroom .swatch{width:36px;height:36px;padding:0;border-radius:50%}
+    #classroom .tools .on{outline:3px solid var(--ink);outline-offset:1px}
+    @media(max-width:700px){#classroom .call.sharing{grid-template-columns:minmax(0,1fr)}
+      #classroom .sharing .videos{flex-direction:row}#classroom .sharing figure{width:50%}}`;
   document.head.append(style);
 
   window.openClassroom = async ({ room: key, name, other, role }) => {
@@ -52,23 +67,141 @@
       track.enabled = !track.enabled;
       e.target.textContent = track.enabled ? off : on;
     };
-    r.videoTrack = () => (r.screen || r.stream).getVideoTracks()[0] || null;
-    const swapVideo = () => r.pc?.getTransceivers().find((t) => t.receiver.track.kind === 'video')?.sender.replaceTrack(r.videoTrack());
+    r.cameraTrack = () => r.stream.getVideoTracks()[0] || null;
+    r.screenTrack = () => r.screen?.getVideoTracks()[0] || null;
+    const sendScreen = () => r.pc?.getTransceivers()[2]?.sender.replaceTrack(r.screenTrack());
+
+    r.screenVideo = make('video', { autoplay: true, muted: true, playsInline: true });
+    const canvas = make('canvas', { ariaLabel: 'Annotations on the shared screen' });
+    const frame = make('div', { className: 'screen' }, r.screenVideo, canvas);
+    const tools = make('div', { className: 'tools' });
+    const stage = make('div', { className: 'stage' }, tools, frame);
+    const fit = () => {
+      const { videoWidth: w, videoHeight: h } = r.screenVideo;
+      const ratio = w && h ? w / h : 16 / 9;
+      frame.style.aspectRatio = ratio;
+      frame.style.width = `min(100%, ${75 * ratio}vh)`; // the frame matches the picture, so drawings line up
+      paint();
+    };
+    r.screenVideo.onresize = r.screenVideo.onloadedmetadata = fit;
+
+    // Who is sharing: { by: 'teacher' | 'student' } or nothing.
+    let shared = null;
+    r.layout = () => {
+      const theirs = !r.screen && shared && shared.by !== role && r.remoteScreen;
+      const on = !!(r.screen || theirs);
+      r.call.classList.toggle('sharing', on);
+      const source = r.screen || (theirs ? r.remoteScreen : null);
+      if (r.screenVideo.srcObject !== source) r.screenVideo.srcObject = source;
+      share.disabled = !!theirs;
+      tools.hidden = role !== 'teacher';
+      canvas.classList.toggle('drawing', role === 'teacher');
+      if (on) fit();
+    };
+
+    // ---- annotations: points are stored as 0..1 of the picture, so every screen size matches ----
+    const strokes = new Map();
+    let colour = '#e11d48', highlight = false, current = null, sentAt = 0;
+    function paint() {
+      const width = canvas.clientWidth, height = canvas.clientHeight;
+      if (!width) return;
+      canvas.width = width * devicePixelRatio;
+      canvas.height = height * devicePixelRatio;
+      const g = canvas.getContext('2d');
+      g.scale(devicePixelRatio, devicePixelRatio);
+      g.lineCap = g.lineJoin = 'round';
+      [...strokes.values()].sort((a, b) => a.at - b.at).forEach((s) => {
+        g.globalAlpha = s.highlight ? 0.35 : 1;
+        g.strokeStyle = s.colour;
+        g.lineWidth = width * (s.highlight ? 0.022 : 0.004);
+        g.beginPath();
+        g.moveTo(s.points[0] * width, s.points[1] * height);
+        for (let i = 0; i < s.points.length; i += 2) g.lineTo(s.points[i] * width, s.points[i + 1] * height);
+        g.stroke();
+      });
+    }
+    const resized = new ResizeObserver(() => paint());
+    resized.observe(canvas);
+    r.stops.push(() => resized.disconnect());
+
+    const saveStroke = (s) => r.path && fs.doc(`${r.path}/ink/${s.id}`).set({ ...s, points: [...s.points] }).catch(failed);
+    const removeStroke = (id) => {
+      strokes.delete(id);
+      paint();
+      if (r.path) fs.doc(`${r.path}/ink/${id}`).delete().catch(failed);
+    };
+    const clearInk = () => [...strokes.keys()].forEach(removeStroke);
+    const point = (e) => {
+      const box = canvas.getBoundingClientRect();
+      return [(e.clientX - box.left) / box.width, (e.clientY - box.top) / box.height]
+        .map((n) => Math.round(Math.min(1, Math.max(0, n)) * 10000) / 10000);
+    };
+    canvas.onpointerdown = (e) => {
+      if (role !== 'teacher' || e.button !== 0) return;
+      canvas.setPointerCapture(e.pointerId);
+      current = { id: newId(), at: Date.now(), colour, highlight, points: point(e) };
+      current.points.push(...current.points); // a tap leaves a dot
+      strokes.set(current.id, current);
+      paint();
+    };
+    canvas.onpointermove = (e) => {
+      if (!current) return;
+      if (current.points.length < 3000) current.points.push(...point(e));
+      paint();
+      if (Date.now() - sentAt > 300) { sentAt = Date.now(); saveStroke(current); } // students see it as you draw
+    };
+    canvas.onpointerup = canvas.onpointercancel = () => {
+      if (!current) return;
+      saveStroke(current);
+      current = null;
+    };
+
+    const colours = [['Red', '#e11d48'], ['Blue', '#2563eb'], ['Green', '#16a34a'], ['Yellow', '#facc15'], ['Black', '#111827']];
+    const pen = button('Pen', () => pick(colour, false));
+    const marker = button('Highlighter', () => pick(colour, true));
+    const swatches = colours.map(([label, value]) => {
+      const b = button('', () => pick(value, highlight));
+      b.className = 'swatch';
+      b.style.background = value;
+      b.title = label;
+      b.setAttribute('aria-label', label);
+      return b;
+    });
+    function pick(value, wide) {
+      colour = value;
+      highlight = wide;
+      pen.classList.toggle('on', !wide);
+      marker.classList.toggle('on', wide);
+      swatches.forEach((b, i) => b.classList.toggle('on', colours[i][1] === value));
+    }
+    pick(colour, false);
+    tools.append(pen, marker, ...swatches,
+      button('Undo', () => { const last = [...strokes.values()].sort((a, b) => a.at - b.at).pop(); if (last) removeStroke(last.id); }),
+      button('Clear all', clearInk));
+
+    const shareDoc = () => fs.doc(`${r.path}/live/share`);
+    const stopShare = () => {
+      if (!r.screen) return;
+      r.screen.getTracks().forEach((t) => t.stop());
+      r.screen = null;
+      share.textContent = 'Share screen';
+      sendScreen();
+      clearInk();
+      if (r.path) shareDoc().delete().catch(failed);
+      r.layout();
+    };
     const share = button('Share screen', async () => {
-      const stop = () => {
-        r.screen?.getTracks().forEach((t) => t.stop());
-        r.screen = null;
-        share.textContent = 'Share screen';
-        swapVideo();
-      };
-      if (r.screen) return stop();
+      if (r.screen) return stopShare();
       try {
         const screen = await navigator.mediaDevices.getDisplayMedia({ video: true });
         if (room !== r) return screen.getTracks().forEach((t) => t.stop());
+        clearInk();
         r.screen = screen;
-        screen.getVideoTracks()[0].onended = stop;
+        screen.getVideoTracks()[0].onended = stopShare;
         share.textContent = 'Stop sharing';
-        swapVideo();
+        sendScreen();
+        if (r.path) shareDoc().set({ by: role }).catch(failed);
+        r.layout();
       } catch {
         r.say('Screen sharing was not started.');
       }
@@ -90,12 +223,15 @@
         share,
         button('Leave class', leave)),
       status,
-      make('div', { className: 'videos' },
-        make('figure', {}, r.theirs, make('figcaption', { textContent: other })),
-        make('figure', {}, mine, make('figcaption', { textContent: `${name} (you)` }))),
+      (r.call = make('div', { className: 'call' },
+        make('div', { className: 'videos' },
+          make('figure', {}, r.theirs, make('figcaption', { textContent: other })),
+          make('figure', {}, mine, make('figcaption', { textContent: `${name} (you)` }))),
+        stage)),
       make('div', { className: 'card' }, make('h3', { textContent: 'Lesson board' }), board),
       make('div', { className: 'card' }, make('h3', { textContent: 'Chat' }), log, chat));
     document.body.append(r.view);
+    r.layout();
 
     const addChat = (m) => {
       log.append(make('div', {}, make('b', { textContent: `${m.from}: ` }), m.text));
@@ -136,6 +272,19 @@
       s.docs.map((d) => d.data()).filter((m) => m.at > seen).forEach((m) => { seen = m.at; addChat(m); });
     });
 
+    listen(shareDoc(), (s) => {
+      const value = s.data() || null;
+      if (value?.by === role && !r.screen) return void shareDoc().delete().catch(failed); // left over from a closed tab
+      shared = value;
+      r.layout();
+    });
+    listen(fs.collection(`${r.path}/ink`).orderBy('at'), (s) => {
+      strokes.clear();
+      s.docs.map((d) => d.data()).forEach((stroke) => strokes.set(stroke.id, stroke));
+      if (current) strokes.set(current.id, current);
+      paint();
+    });
+
     try {
       await r.mineRef.set({ id: r.id });
     } catch {
@@ -154,7 +303,7 @@
           calling = student.id;
           callId = newId();
           const pc = newCall(r, other);
-          for (const kind of ['audio', 'video']) pc.addTransceiver(kind, { direction: 'sendrecv' });
+          for (const kind of ['audio', 'video', 'video']) pc.addTransceiver(kind, { direction: 'sendrecv' });
           await sendTracks(r, pc);
           await pc.setLocalDescription(await pc.createOffer());
           await gathered(pc);
@@ -186,7 +335,11 @@
     const pc = (r.pc = new RTCPeerConnection(RTC));
     const remote = new MediaStream();
     r.theirs.srcObject = remote;
-    pc.ontrack = (e) => remote.addTrack(e.track);
+    pc.ontrack = (e) => {
+      if (pc.getTransceivers().indexOf(e.transceiver) === 2) r.remoteScreen = new MediaStream([e.track]);
+      else remote.addTrack(e.track);
+      r.layout();
+    };
     pc.onconnectionstatechange = () => {
       if (r.pc !== pc) return;
       if (pc.connectionState === 'connected') r.say('Connected');
@@ -195,10 +348,11 @@
     };
     return pc;
   }
-  const sendTracks = (r, pc) => Promise.all(pc.getTransceivers().map((t) => {
-    const kind = t.receiver.track.kind;
-    return t.sender.replaceTrack(kind === 'video' ? r.videoTrack() : r.stream.getAudioTracks()[0]);
-  }));
+  // Order matters and is the same on both sides: 0 microphone, 1 camera, 2 shared screen.
+  const sendTracks = (r, pc) => {
+    const tracks = [r.stream.getAudioTracks()[0] || null, r.cameraTrack(), r.screenTrack()];
+    return Promise.all(pc.getTransceivers().map((t, i) => t.sender.replaceTrack(tracks[i])));
+  };
   // Wait for network addresses so each side needs only one message (fewer Firestore writes).
   const gathered = (pc) => new Promise((done) => {
     if (pc.iceGatheringState === 'complete') return done();
@@ -209,6 +363,8 @@
     r.pc?.close();
     r.pc = null;
     r.theirs.srcObject = null;
+    r.remoteScreen = null;
+    r.layout();
     r.say(message);
   }
   function leave() {
@@ -217,6 +373,7 @@
     room = null;
     r.stops.forEach((stop) => stop());
     r.mineRef?.delete().catch(() => {});
+    if (r.screen && r.path) fs.doc(`${r.path}/live/share`).delete().catch(() => {});
     r.pc?.close();
     r.screen?.getTracks().forEach((t) => t.stop());
     r.stream.getTracks().forEach((t) => t.stop());
